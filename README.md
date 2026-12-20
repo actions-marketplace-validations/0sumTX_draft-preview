@@ -1,14 +1,13 @@
-# 0tx draft · Solana Devnet PR Preview Action
+# Solana devnet previews for pull requests
 
-Drop-in GitHub Action that gives every Solana pull request a live devnet program preview with **0 SOL, no funded CI wallet, no RPC key, and no 0tx account**:
+Open a pull request and get a live Solana program in a GitHub comment. Draft covers the rent. Reviewers can try supported instructions in the browser without a wallet.
 
-- Reserves a devnet Program ID from [0tx.io/draft](https://0tx.io/draft) (pooled rent, automatically reclaimed on close or expiry).
-- Exports `DRAFT_PROGRAM_ID` and runs your `build-cmd` (native `cargo build-sbf` or Anchor).
-- Uploads the compiled sBPF v3 `.so` binary and waits for devnet confirmation.
-- Posts and updates a single sticky PR comment (`<!-- 0tx-draft-preview -->`) with the Program ID, Solana Explorer link, deploy/upgrade transaction, binary hash, and lease expiry.
-- On subsequent pushes (when `lease-key` is set), upgrades the **same** Program ID in place. On PR close/merge, tears down the lease and reports the devnet SOL reclaimed.
+[Try the high score demo](https://github.com/0sumTX/draft-preview-demo/pull/2) · [Add the workflow](#quick-start-copy-into-githubworkflowsdraft-previewyml)
 
-Zero npm dependencies—runs directly on Node 20/24 shipped with GitHub runners.
+The Action runs your build with `DRAFT_PROGRAM_ID`, deploys the sBPF v3 binary and updates one PR comment. No funded CI wallet, RPC key or 0tx account required.
+
+- Set `idl-path` to publish an interface and let reviewers simulate supported instructions.
+- Set `lease-key` to keep the same program ID across pushes and reclaim rent when the PR closes. Without it, each run gets a fresh preview that expires automatically.
 
 ## Quick start (copy into `.github/workflows/draft-preview.yml`)
 
@@ -33,7 +32,7 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -56,25 +55,39 @@ jobs:
 
 ## Anchor programs
 
-Inject `$DRAFT_PROGRAM_ID` into `declare_id!` and `Anchor.toml` inside `build-cmd` before running `anchor build`:
+Use a runner with your project’s Anchor toolchain. Set `declare_id!` and the existing devnet entry in `Anchor.toml` to `$DRAFT_PROGRAM_ID` before building. Adjust `my_prog` to match your project.
 
 ```yaml
       - uses: 0sumTX/draft-preview@v1
         with:
           build-cmd: |
             sed -i "s/declare_id!(\".*\")/declare_id!(\"$DRAFT_PROGRAM_ID\")/" programs/my_prog/src/lib.rs
+            sed -i "/^\[programs\.devnet\]/,/^\[/s/^my_prog = .*/my_prog = \"$DRAFT_PROGRAM_ID\"/" Anchor.toml
             anchor build -- --arch v3
           so-path: target/deploy/my_prog.so
           lease-key: ${{ secrets.DRAFT_PREVIEW_KEY }}
 ```
+
+## Let reviewers try an instruction
+
+In v1.2.0 and later, add this line under `with` to publish the matching interface description (IDL). It is **public by default**, even for a private GitHub repository.
+
+```yaml
+idl-path: target/idl/my_prog.json
+```
+
+The Action reads only the selected file after the build. It accepts an Anchor or Codama JSON file up to 512 KiB inside the checkout. A missing or invalid file stops the run before the binary upload. After the binary is live, the Action uploads the IDL even when the binary is unchanged. If the service refuses the IDL, the step fails and the PR comment reports that the program is live but the IDL upload failed.
+
+For a nonempty top-level `instructions` array, **Simulate** opens the preview’s instruction list. Pick an instruction, supply its inputs and accounts, then run the simulation to inspect logs without sending a transaction. Nested Codama interfaces can be hosted but the simulator reads top-level instructions only. Omitting `idl-path` skips the upload and leaves any previously hosted IDL in place.
 
 ## Inputs
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
 | `so-path` | On deploy | `""` | Path to compiled sBPF v3 `.so` binary (relative to `working-directory` or absolute). |
+| `idl-path` | No | `""` | IDL JSON to publish after deployment. Relative paths resolve from `working-directory`. |
 | `build-cmd` | No | `""` | Shell command to build after reserving `DRAFT_PROGRAM_ID`. |
-| `working-directory` | No | `.` | Working directory for `build-cmd` and relative `so-path`. |
+| `working-directory` | No | `.` | Working directory for `build-cmd`, `so-path` and `idl-path`. |
 | `max-bytes` | No | server default | Reserve size upper bound in bytes (smaller values reserve less pool rent). |
 | `pad-to-max-bytes` | No | `false` | Zero-pad `.so` up to `max-bytes` so small upgrades avoid devnet data extension. |
 | `expected-sha256` | No | `""` | Expected digest of the final upload bytes (including padding). |
@@ -99,13 +112,15 @@ npx github:0sumTX/draft-preview deploy target/deploy/my_program.so --build "carg
 # Host Anchor/Codama IDL publicly with CORS
 npx github:0sumTX/draft-preview idl target/idl/my_program.json
 
-# Fund one devnet test wallet (0.1 SOL) for this deployed lease (shares drip limits)
+# Request one drip for a deployed lease, subject to Drip limits
 npx github:0sumTX/draft-preview fund-tester <devnet-wallet-address>
 
 # Extend up to 30 days or close early to reclaim rent
 npx github:0sumTX/draft-preview extend
 npx github:0sumTX/draft-preview close
 ```
+
+The CLI in this checkout retries `428 pow_required` once before expiry. It reports funding only with a `devnet_tx` signature for the requested devnet address and [Drip amount](https://0tx.io/drip/v1/stats). On `delivery_pending`, 0tx retries the transfer. Check the balance before requesting again.
 
 ## Upload integrity
 
@@ -121,6 +136,8 @@ These checks compare local bytes with service-reported hashes; they do not estab
 npx skills add 0sumTX/draft-preview
 ```
 
-## Live example
+## Examples
+
+In [PR #2](https://github.com/0sumTX/draft-preview-demo/pull/2), choose **Simulate** and open **Simulate on Devnet** under `check_score`. Run with `42` and then `43`. Only the second score should beat the record. Check the comment for the current lease expiry.
 
 See [0sumTX/draft-preview-demo](https://github.com/0sumTX/draft-preview-demo) ([PR #1](https://github.com/0sumTX/draft-preview-demo/pull/1)) for a verified end-to-end run of `0sumTX/draft-preview@v1` deploying, upgrading in place on the same Program ID, and reclaiming `0.084823075` devnet SOL on PR close.
