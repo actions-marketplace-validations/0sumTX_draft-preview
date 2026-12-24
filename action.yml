@@ -7,7 +7,7 @@ branding:
 
 inputs:
   so-path:
-    description: "Path to the compiled sBPF v3 .so binary (relative to working-directory or absolute). Required on deploy."
+    description: "Path to the compiled sBPF v3 .so binary (relative to working-directory or absolute). Omit with build-cmd for automatic discovery of one Solana Rust program."
     required: false
     default: ""
   idl-path:
@@ -43,15 +43,15 @@ inputs:
     required: false
     default: ""
   install-sbf:
-    description: "Install and cache cargo-build-sbf and platform tools v1.56 for the build command on Linux x64."
+    description: "Install and cache cargo-build-sbf and platform tools v1.56 on Linux x64. Auto installs only for automatic builds."
     required: false
-    default: "false"
+    default: "auto"
   working-directory:
     description: "Working directory for build-cmd, verify-cmd, so-path, idl-path and report-path."
     required: false
     default: "."
   max-bytes:
-    description: "Upload cap in bytes. Defaults to the file size for one-off prebuilt previews or 1 MiB for builds and reusable IDs. Maximum 2 MiB."
+    description: "Upload cap in bytes. Automatic builds use 192 KiB, 512 KiB or 2 MiB. One-off prebuilt uploads default to the file size. Custom builds and reusable prebuilt previews default to 512 KiB."
     required: false
     default: ""
   pad-to-max-bytes:
@@ -66,8 +66,12 @@ inputs:
     description: "Optional 16+ char secret (e.g. secrets.DRAFT_PREVIEW_KEY) to persist encrypted lease state across PR commits for in-place upgrades and early close."
     required: false
     default: ""
+  auto-renew:
+    description: "Renew a saved PR preview on successful deployments in its free renewal window."
+    required: false
+    default: "false"
   mode:
-    description: "Action mode: auto (close on PR closed, else deploy), deploy, verify (offline checks/report only, no devnet deploy), close, or check (source-only fork RPC test review)."
+    description: "Action mode: auto (close on PR closed, else deploy), deploy, verify (offline only), extend (renew a saved PR preview), close, or check (fork RPC test review)."
     required: false
     default: "auto"
   comment:
@@ -90,10 +94,10 @@ inputs:
 outputs:
   lease-id:
     description: "0tx draft lease id (drf_...)."
-    value: ${{ steps.deploy.outputs.lease-id || steps.close.outputs.lease-id || steps.prepare.outputs.lease-id }}
+    value: ${{ steps.deploy.outputs.lease-id || steps.close.outputs.lease-id || steps.extend.outputs.lease-id || steps.prepare.outputs.lease-id }}
   program-id:
     description: "Deployed Solana devnet program ID."
-    value: ${{ steps.deploy.outputs.program-id || steps.close.outputs.program-id || steps.prepare.outputs.program-id }}
+    value: ${{ steps.deploy.outputs.program-id || steps.close.outputs.program-id || steps.extend.outputs.program-id || steps.prepare.outputs.program-id }}
   explorer-url:
     description: "Solana Explorer URL for the devnet program."
     value: ${{ steps.deploy.outputs.explorer-url }}
@@ -141,10 +145,16 @@ outputs:
     value: ${{ steps.deploy.outputs.verify-status || steps.verify.outputs.verify-status || steps.prepare.outputs.verify-status }}
   expires-at:
     description: "ISO-8601 lease expiry timestamp."
-    value: ${{ steps.deploy.outputs.expires-at || steps.prepare.outputs.expires-at }}
+    value: ${{ steps.deploy.outputs.expires-at || steps.extend.outputs.expires-at || steps.prepare.outputs.expires-at }}
+  free-extensions-remaining:
+    description: "Free renewals remaining after deployment or extension, including zero. Empty if unavailable."
+    value: ${{ steps.deploy.outputs.free-extensions-remaining || steps.extend.outputs.free-extensions-remaining }}
+  next-extension-at:
+    description: "ISO-8601 start of the next renewal window. Empty when no window is available."
+    value: ${{ steps.deploy.outputs.next-extension-at || steps.extend.outputs.next-extension-at }}
   status:
-    description: "Final status (deployed, verified, changed, incomplete, observations, skipped, failed, closed, closing, or none)."
-    value: ${{ steps.deploy.outputs.status || steps.verify.outputs.status || steps.close.outputs.status || steps.prepare.outputs.status }}
+    description: "Final status (deployed, verified, changed, incomplete, observations, skipped, failed, extended, closed, closing, or none)."
+    value: ${{ steps.deploy.outputs.status || steps.verify.outputs.status || steps.close.outputs.status || steps.extend.outputs.status || steps.prepare.outputs.status }}
   recovered-sol:
     description: "Devnet SOL reclaimed on close (empty if queued)."
     value: ${{ steps.close.outputs.recovered-sol }}
@@ -157,6 +167,7 @@ runs:
       shell: bash
       env:
         INPUT_MODE: ${{ inputs.mode }}
+        AUTO_BUILD: ${{ inputs.so-path == '' && inputs.build-cmd == '' }}
         INSTALL_SBF: ${{ inputs.install-sbf }}
         EVENT_ACTION: ${{ github.event.action }}
         PR_NUM: ${{ github.event.pull_request.number }}
@@ -165,14 +176,15 @@ runs:
         if [[ "$mode" == "auto" ]]; then
           if [[ "$EVENT_ACTION" == "closed" ]]; then mode="close"; else mode="deploy"; fi
         fi
-        if [[ "$mode" != "deploy" && "$mode" != "verify" && "$mode" != "close" && "$mode" != "check" ]]; then
-          echo "::error::Unsupported mode '$mode'. Use auto, deploy, verify, close, or check."
+        if [[ "$mode" != "deploy" && "$mode" != "verify" && "$mode" != "close" && "$mode" != "extend" && "$mode" != "check" ]]; then
+          echo "::error::Unsupported mode '$mode'. Use auto, deploy, verify, extend, close, or check."
           exit 1
         fi
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "state-name=0tx-draft-lease-pr-${PR_NUM:-manual}" >> "$GITHUB_OUTPUT"
         echo "lease-file=$RUNNER_TEMP/0tx-draft-lease.json" >> "$GITHUB_OUTPUT"
         echo "enc-file=$RUNNER_TEMP/0tx-draft-lease.enc.json" >> "$GITHUB_OUTPUT"
+        if [[ "$INSTALL_SBF" == "auto" && "$mode" == "deploy" ]]; then INSTALL_SBF="$AUTO_BUILD"; fi
         if [[ ( "$mode" == "deploy" || "$mode" == "verify" ) && "$INSTALL_SBF" == "true" ]]; then
           if [[ "$RUNNER_OS/$RUNNER_ARCH" != Linux/X64 ]]; then
             echo "::error::install-sbf requires Linux x64. Use ubuntu-24.04 or provide your own compiler."
@@ -214,7 +226,7 @@ runs:
         tar -xjf platform-tools.tar.bz2 -C draft-sbf/v1.56/platform-tools
 
     - name: Restore encrypted lease artifact
-      if: (steps.ctx.outputs.mode == 'deploy' || steps.ctx.outputs.mode == 'close') && inputs.lease-key != ''
+      if: (steps.ctx.outputs.mode == 'deploy' || steps.ctx.outputs.mode == 'close' || steps.ctx.outputs.mode == 'extend') && inputs.lease-key != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
@@ -239,6 +251,17 @@ runs:
           unzip -p "$archive" 0tx-draft-lease.enc.json > "$ENC_FILE"
           rm -f "$archive"
         fi
+
+    - name: Extend saved PR preview
+      id: extend
+      if: steps.ctx.outputs.mode == 'extend'
+      shell: bash
+      env:
+        API_URL: ${{ inputs.api-url }}
+        LEASE_ENC_FILE: ${{ steps.ctx.outputs.enc-file }}
+        LEASE_KEY: ${{ inputs.lease-key }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: node "$GITHUB_ACTION_PATH/index.mjs" extend
 
     - name: Close preview lease
       id: close
@@ -275,7 +298,13 @@ runs:
         COMMENT: ${{ inputs.comment }}
         GH_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-      run: node "${{ github.action_path }}/index.mjs" prepare
+        DRAFT_SBF_DIR: ${{ steps.ctx.outputs.sbf-dir }}
+      run: |
+        if [[ -n "$DRAFT_SBF_DIR" ]]; then
+          export PATH="$DRAFT_SBF_DIR/bin:$PATH"
+          export SOLANA_PLATFORM_TOOLS_DIR="$DRAFT_SBF_DIR"
+        fi
+        node "$GITHUB_ACTION_PATH/index.mjs" prepare
 
     - name: Save encrypted lease artifact
       if: steps.ctx.outputs.mode == 'deploy' && steps.prepare.outputs.created == 'true' && inputs.lease-key != ''
@@ -295,6 +324,7 @@ runs:
         API_URL: ${{ inputs.api-url }}
         LEASE_FILE: ${{ steps.ctx.outputs.lease-file }}
         LEASE_ENC_FILE: ${{ steps.ctx.outputs.enc-file }}
+        AUTO_RENEW: ${{ inputs.auto-renew }}
         LEASE_KEY: ${{ inputs.lease-key }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         BUILD_CMD: ${{ inputs.build-cmd }}
@@ -350,7 +380,7 @@ runs:
         node "${{ github.action_path }}/index.mjs" verify
 
     - name: Scrub temporary lease credentials
-      if: always() && (steps.ctx.outputs.mode == 'deploy' || steps.ctx.outputs.mode == 'close')
+      if: always() && (steps.ctx.outputs.mode == 'deploy' || steps.ctx.outputs.mode == 'close' || steps.ctx.outputs.mode == 'extend')
       shell: bash
       env:
         LEASE_FILE: ${{ steps.ctx.outputs.lease-file }}

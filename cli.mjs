@@ -9,8 +9,8 @@
  *   npx github:0sumTX/draft-preview close
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,13 +28,18 @@ import {
 
 const USAGE = `0tx draft CLI — Solana devnet previews & verification with 0 SOL (https://0tx.io/draft)
 
+Free CLI leases last 7 days with --max-bytes 65536 or less, otherwise 1 day. No renewals.
+Upload within one hour to keep the ID.
+GitHub Action previews start with seven days and support two seven-day renewals.
+
 Commands:
+  init                      Add .github/workflows/draft-preview.yml to this repository
   deploy <program.so>       Reserve (or reuse) a devnet lease, deploy/upgrade .so, verify on-chain, print links
     --build "<cmd>"         Run build command after reserving DRAFT_PROGRAM_ID
     --idl <path.json>       Upload Anchor/Codama IDL JSON after deploy
     --receipt <path.json>   Upload LiteSVM execution receipt JSON (0tx.litesvm.receipt.v1) after deploy
     --expected-sha256 <hex> Verify local and uploaded bytes match an exact 64-char SHA-256 digest
-    --max-bytes <int>       Upload cap for a new ID in bytes (default 1048576, maximum 2097152)
+    --max-bytes <int>       Upload cap for a new ID in bytes (default 524288, maximum 2097152)
     --pad                   Zero-pad .so to --max-bytes
   verify                    Check live on-chain ProgramData SHA-256 against the active lease
   idl <path.json>           Upload Anchor/Codama IDL JSON to the active lease (hosted publicly with CORS)
@@ -50,7 +55,7 @@ Commands:
     --base <ref>            Compare changed tests with the branch point (e.g. upstream/main)
     --repo <owner/repo>     Link to the exact lines in the fork at HEAD
   fund-tester <pubkey>      Request one devnet drip per deployed lease (shares drip limits)
-  extend                    Renew a deployed free lease in its final 72 hours (twice per ID)
+  extend                    Renew a deployed free Action lease in its final 72 hours (twice per ID)
   status                    Show current lease status, fronted rent, and links
   close                     Close the lease early, reclaim devnet SOL rent, and delete local lease file
 
@@ -110,6 +115,26 @@ async function main() {
     return;
   }
 
+  if (cmd === "init") {
+    assert(rawArgs.length === 1, "Usage: init");
+    const root = realpathSync(execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim());
+    const dir = resolve(root, ".github", "workflows");
+    for (const path of [resolve(root, ".github"), dir]) {
+      if (!existsSync(path)) mkdirSync(path);
+      assert(realpathSync(path) === path, "Refusing to install through a symlink");
+    }
+    const target = resolve(dir, "draft-preview.yml");
+    const template = readFileSync(new URL("./draft-preview.yml", import.meta.url), "utf8");
+    if (existsSync(target)) {
+      assert(realpathSync(target) === target && readFileSync(target, "utf8") === template, "A different .github/workflows/draft-preview.yml already exists. Keeping it unchanged.");
+      console.log("Draft preview workflow already installed.");
+      return;
+    }
+    writeFileSync(target, template, { flag: "wx" });
+    console.log("Added .github/workflows/draft-preview.yml. Commit it to enable public devnet previews on same-repo PRs.");
+    return;
+  }
+
   if (cmd === "check") {
     assert(!arg && Object.keys(flags).every(k => k === "base" || k === "repo"), "Usage: check [--base ref] [--repo owner/repo]");
     const { checkLocal } = await import("./check.mjs");
@@ -127,7 +152,7 @@ async function main() {
 
     const existing = readLeaseFile(leasePath);
     const { lease, created } = await prepareLease({ apiUrl, existingLease: existing, maxBytes });
-    if (created || !existsSync(leasePath)) {
+    if (created || lease.expires_at !== existing?.expires_at || !existsSync(leasePath)) {
       writeFileSync(leasePath, JSON.stringify(lease, null, 2) + "\n", { mode: 0o600 });
     }
     console.log(created ? `Reserved new lease ${lease.id} (${lease.program_id})` : `Reusing lease ${lease.id} (${lease.program_id})`);

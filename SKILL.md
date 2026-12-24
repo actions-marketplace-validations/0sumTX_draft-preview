@@ -3,28 +3,36 @@ name: draft-preview
 description: Deploy, verify, and review Solana programs on devnet with 0 SOL in GitHub Actions or via CLI (0tx.io/draft). Use when setting up Solana devnet PR previews, prefilled simulation examples, custom verification reports, LiteSVM receipts, or funding a devnet tester wallet.
 ---
 
-# 0tx draft — Solana PR Previews & Verification (GitHub Action + CLI)
+# Draft for GitHub
 
 Deploy, verify on-chain, and review Solana sBPF v3+ programs on devnet with **0 SOL, no funded CI wallet, no RPC key, and no 0tx account**, backed by [0tx.io/draft](https://0tx.io/draft).
 
 ## GitHub Actions (one canonical Action: `0sumTX/draft-preview@v1`)
 
-Start with the [complete workflow](https://github.com/0sumTX/draft-preview#quick-start-copy-into-githubworkflowsdraft-previewyml) for same-repo PRs. On Linux x64 with Cargo and rustup, `install-sbf: true` installs and caches `cargo-build-sbf` and platform tools `v1.56`. Omit `install-sbf` for custom toolchains (such as Crust, Rootbit, Rattle, or prebuilt `.so` files).
+For one Solana Rust program, run `npx github:0sumTX/draft-preview init` in the repository or [add Draft from GitHub](https://0tx.io/draft#github). Commit `.github/workflows/draft-preview.yml`. The [reusable workflow](https://github.com/0sumTX/draft-preview#quick-start-copy-into-githubworkflowsdraft-previewyml) handles installation, program discovery, the program ID, sBPF v3 builds, public devnet deployment, on-chain verification and the PR comment. It reuses encrypted lease state via GitHub OIDC, attempts eligible renewals on updates and closes on PR close. No account or repository secret required. Forks and Dependabot are skipped. A private repository still produces a public devnet preview.
 
 ```yaml
-- uses: 0sumTX/draft-preview@v1
-  with:
-    install-sbf: true
-    build-cmd: cargo build-sbf --tools-version v1.56 --arch v3
-    so-path: target/deploy/my_program.so
-    lease-key: ${{ secrets.DRAFT_PREVIEW_KEY }} # optional: upgrades same ID & reclaims rent on PR close
+name: Draft preview
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  id-token: write
+jobs:
+  preview:
+    uses: 0sumTX/draft-preview/.github/workflows/preview.yml@v1
 ```
 
-New free previews from this Action default to **72 hours from reservation**. Check `expires-at` for the deadline. Reusing an ID does not restart the clock. Rerun after expiry to get a new ID. The CLI keeps the regular API term.
+For a workspace with multiple program crates, choose one using `with.working-directory` under the `preview` job. For another toolchain, custom checks or a public IDL, use the [standalone Action](https://github.com/0sumTX/draft-preview#custom-workflow) after checkout. It needs `lease-key` for persistence and `auto-renew: true` to renew automatically.
 
-A deployed free lease can renew twice for seven days each in the final 72 hours of each term. Previous renewals count. Existing expiry dates stand. Check `free_extensions_remaining` and `next_extension_at` in [lease status](https://0tx.io/draft/llms.txt). An upgrade does not reset either limit.
+New free Action previews start with seven days. [Check live limits](https://0tx.io/draft/v1/info). Of 500 slots, 400 are reserved for GitHub Action previews capped at 192 KiB or less. Those previews can also use the 100 shared slots. Every reservation needs available devnet rent. The active limit per IP is 10 for small Action requests and 5 for larger ones. Both allow 20 starts per rolling 24 hours. Direct CLI, API and MCP leases get seven days for caps up to 64 KiB (`max_bytes: 65536`), otherwise one day. Both use shared slots with 2 active, 4 starts and no free renewals. IP counters are shared. IDs with zero uploads qualify for hourly cleanup after 72 hours for the Action or one hour for direct clients.
 
-One-off prebuilt Action previews default to the uploaded file size. Source builds and reusable IDs default to 1 MiB. For a larger build, set `max-bytes: 2097152` in the Action or `--max-bytes 2097152` in the CLI before reserving. Existing IDs keep their original cap across pushes and renewals.
+One-off prebuilt previews use the file size. Automatic builds select 192 KiB, 512 KiB or 2 MiB after measuring the program. Custom source builds and reusable prebuilt previews default to 512 KiB. Set `max-bytes: 196608` for priority if this build and future upgrades fit, or request up to `2097152` bytes (2 MiB) before reserving. An existing ID keeps its cap.
+
+Check `expires-at`, `free-extensions-remaining` and `next-extension-at`. A deployed free Action preview can renew twice for seven days each, in the final 72 hours of each term. For manual renewal in a custom workflow use [`mode: extend`](https://github.com/0sumTX/draft-preview#renew-a-pr-preview) on the same PR with the original `lease-key` and saved artifact. Renewal updates the summary and outputs. On refusal, check the live deadline and window. A push checks the live deadline before replacing the ID.
 
 ### Opt-in capabilities
 
@@ -57,9 +65,11 @@ npx github:0sumTX/draft-preview check --base upstream/main --repo owner/fork
 # Request one devnet drip for a deployed lease, subject to Drip limits
 npx github:0sumTX/draft-preview fund-tester <devnet-wallet-address>
 
-# Renew a deployed lease in its final 72 hours or close early to reclaim rent
-npx github:0sumTX/draft-preview extend
+# Close early to reclaim rent
 npx github:0sumTX/draft-preview close
+
+# Only for an eligible Action lease with its own credential file
+npx github:0sumTX/draft-preview extend --lease /path/to/action-lease.json
 ```
 
 Full HTTP API spec: `https://0tx.io/draft/llms.txt` · `https://0tx.io/draft/openapi.json`.
