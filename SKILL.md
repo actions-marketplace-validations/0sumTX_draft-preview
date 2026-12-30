@@ -1,9 +1,13 @@
 ---
 name: draft-preview
-description: Deploy, verify, and review Solana programs on devnet with 0 SOL in GitHub Actions or via CLI (0tx.io/draft). Use when setting up Solana devnet PR previews, prefilled simulation examples, custom verification reports, LiteSVM receipts, or funding a devnet tester wallet.
+description: Review Solana release scripts, compare local upgrades and create live devnet previews on GitHub pull requests.
 ---
 
 # Draft
+
+**Check a release.** Run `npx --yes github:0sumTX/draft-preview compat` from the project root. Report the file and line, what could fail and the next check. Verify the CLI with `solana --version` in the release job. A scan cannot confirm a runtime failure or clear a release. Note any skipped files. Use `compat --demo` only for recorded results.
+
+**Compare upgrades.** Use [runtime with a reference](GUIDE.md#compare-release-commands) to distinguish new regressions, existing failures and fixes. Run trusted commands on an isolated local validator. Check the installed bytes even if the command failed. Use `--fail-on-regression` with `--base` for each workflow to block new local regressions regardless of activation.
 
 Deploy, verify on-chain, and review Solana sBPF v3+ programs on devnet with **0 SOL, no funded CI wallet, no RPC key, and no 0tx account**, backed by [0tx.io/draft](https://0tx.io/draft).
 
@@ -35,6 +39,8 @@ One-off prebuilt previews use the file size. Automatic builds select 192 KiB, 51
 Check `expires-at`, `free-extensions-remaining` and `next-extension-at`. A deployed free Action preview can renew twice for seven days each, in the final 72 hours of each term. For manual renewal in a custom workflow use [`mode: extend`](https://github.com/0sumTX/draft-preview/blob/main/GUIDE.md#renew-a-pr-preview) on the same PR with the original workflow identity or `lease-key` and saved artifact. Renewal updates the summary and outputs. On refusal, check the live deadline and window. A push checks the live deadline before replacing the ID.
 
 ### Opt-in capabilities
+
+- **[Runtime compatibility](GUIDE.md#rehearse-a-solana-rule-change).** From v1.12.0, run `npx github:0sumTX/draft-preview runtime old.so larger.so --test 'bash upgrade.sh'` with trusted local commands and Agave 4.5.2. For several paths, repeat `--workflow "Name" --test "command"` with an optional `--base` per group. Use `--balance-sol 3` to set the local payer balance. Each command must use `DRAFT_RPC_URL` and confirm the upgrade. Report each workflow's exit and installed bytes. Keep [client-reported reasons](GUIDE.md#check-several-upgrade-paths) separate from confirmed balances. Use `--cluster devnet` or `--cluster mainnet-beta` for a read-only check of finalized activation. A zero exit can include an advisory or an unknown rollout. Look for `verify-status: passed` for a complete pass.
 
 - **[Anchor event layouts](GUIDE.md#compare-anchor-event-layouts).** Run `npx github:0sumTX/draft-preview events <events.rs|fresh-program.json> <reader.json>` in the application workspace or set `event-source` and `reader-idl` on the direct Action from v1.11.0 onward. Use the exact IDL the consumer loads. Report the first difference or incomplete comparison. A match covers the declared layouts only. Runtime decoding requires a separate test.
 

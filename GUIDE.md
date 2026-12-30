@@ -1,8 +1,72 @@
 # Draft setup and reference
 
-[Draft](https://github.com/0sumTX/draft-preview) deploys Solana programs to devnet from GitHub pull requests.
+Check your release scripts, rehearse a Solana upgrade or add a live devnet preview to a pull request.
 
-[Custom workflow](#custom-workflow) · [Anchor](#anchor-programs) · [Custom checks](#custom-toolchains-and-verifiers-crust-mollusk-python-lean) · [Preview limits](#how-long-previews-last) · [Inputs](#inputs) · [Outputs](#outputs)
+[Check a repo](#check-a-checkout) · [Compare upgrades](#compare-release-commands) · [Install the workflow](#install-the-workflow) · [Custom workflow](#custom-workflow) · [Anchor](#anchor-programs) · [Custom checks](#custom-toolchains-and-verifiers-crust-mollusk-python-lean) · [Preview limits](#how-long-previews-last) · [Inputs](#inputs) · [Outputs](#outputs)
+
+<a name="check-a-checkout"></a>
+
+## Check your release scripts
+
+From the root of your Git repo, run the following with Node.js 20 or later.
+
+```sh
+npx --yes github:0sumTX/draft-preview compat
+```
+
+The download needs network access. The scan stays local. Draft reads source files and build headers without running your scripts, uploading files, connecting to a cluster or changing the checkout. Exit 0 means the scan ran. Invalid arguments or a failed Git listing return 2.
+
+| What Draft found | What to do next |
+| --- | --- |
+| `solana program extend` | If `ExtendProgram` is disabled, this step can fail before the new build is installed. Check [automatic resizing and removal](https://solana.com/upgrades/simpler-program-deploys) separately. |
+| `solana program deploy` or a CLI version | Run `solana --version` inside the release job. Rehearse that exact command with a larger build. |
+| `maxSupportedTransactionVersion` set to 0 or 1 in JS or TypeScript | If this reader will receive [v2 transactions](https://solana.com/upgrades/post-quantum-transaction-signing), replay a v2 response through it. Raising the limit alone cannot prove decoding. |
+| A program in `target/deploy/*.so` | Confirm the release build uses sBPF v3 or later for Draft uploads. A header alone cannot establish that the program runs. |
+
+**No matches?** Confirm which CLI ships the release. A source scan leaves runtime compatibility open. [Rehearse your upgrade](#rehearse-a-solana-rule-change) to see which bytes get installed.
+
+### See a recorded upgrade
+
+```sh
+npx --yes github:0sumTX/draft-preview compat --demo
+```
+
+This displays [six recorded local runs](examples/hello/) without reading your repo. With automatic resizing enabled and `ExtendProgram` disabled, the default deploy on CLI 4.4.2 left the original build in place. Using `--no-auto-extend` on 4.4.2 or switching to 4.5.2 installed the larger build. [Anza changed the CLI](https://github.com/anza-xyz/agave/pull/15899) to skip the extra extension when automatic resizing is active. [A separate comparison](https://github.com/0sumTX/draft-preview/actions/runs/52618004898) reproduced the default failure on 4.3.2.
+
+### What the scan covers
+
+Draft recognizes literal commands in shell scripts, YAML and Makefiles, including common global options before or after `program`. Examples include `-u mainnet`, `-um`, `--url "$RPC"` and `--url=https://example.invalid`. A backslash continuation points to the first line. The report omits option values. Version hints include literal Solana and Agave settings, Anchor.toml and versioned installer commands.
+
+The scan reads tracked and non-ignored untracked files below the current directory. It also checks local program headers even if Git ignores them. Draft marks partial coverage when it skips files, including links and oversized or unreadable files. It checks up to 3,000 source files, 512 KiB each and 24 MiB total, and shows up to eight results per section. Run from a narrower directory for more detail.
+
+Templates, comments and unused files can produce misleading matches. Wrappers and commands assembled at runtime can hide a step.
+
+## Compare release commands
+
+**Did your change break the upgrade, or did it already fail?** Supply the old and new commands. Draft runs each with the same two builds on fresh local validators, first with `ExtendProgram` allowed and then disabled.
+
+Use an isolated runner with Agave 4.5.2. Both trusted scripts must use [Draft’s temporary validator and authority](#rehearse-a-solana-rule-change).
+
+```sh
+npx --yes github:0sumTX/draft-preview runtime old.so larger.so \
+  --base 'bash ci/previous-upgrade.sh' --test 'bash ci/upgrade.sh' --fail-on-regression
+```
+
+Draft compares the commands you provide. It does not check out another Git revision. Without a reference, Draft reports the outcome without attributing a regression.
+
+| Result under the same rule | Meaning |
+| --- | --- |
+| New regression | The old command installed the upgrade and the new command failed. Losing a previously installed candidate also counts when both commands exit nonzero and the new command leaves the original in place. |
+| Existing failure | Both commands failed. The cause can differ. |
+| Fixed | The old command failed and the new one installed the upgrade. |
+| Unchanged | Both commands installed the upgrade successfully. |
+| Comparison incomplete | A command was missing, was interrupted or exited successfully without a verified install. |
+
+Check both the exit code and the installed bytes. A command can fail after installing the build. JSON reports expose `runtime.comparisons` with `workflow` (null for an unnamed command), `allowed` and `disabled`. Values are `regression`, `existing`, `fixed`, `unchanged` or `inconclusive`.
+
+**To block new regressions**, pass `--fail-on-regression` and a `--base` for each workflow. A new local regression exits 1 even if the rule is inactive or activation is unchecked. Without the flag, a failure limited to an unobserved rule can remain advisory. Failures under both rules or the observed active rule still fail. Incomplete command evidence exits 2 unless a failure takes precedence.
+
+For GitHub Actions, use `0sumTX/draft-preview@v1.13.0` and put the same flags in the `runtime` command in `verify-cmd`.
 
 ## Install the workflow
 
@@ -135,6 +199,82 @@ The job summary shows the first difference, the number of reader events compared
 - **Scope.** Draft compares reader events by name, discriminator bytes and ordered Borsh fields, including nested structs. Extra program events are allowed. Fixed byte counts include the discriminator. A match covers the supplied declarations only. It cannot confirm which binary or IDL is deployed, whether a program emits an event, or how the application decodes it.
 - **Results.** CLI exits 0 for a match, 1 for a mismatch and 2 for incomplete evidence. The Action fails on mismatch or incomplete evidence, even with a passing test command. Missing files, the same file on both sides, different explicit program addresses, ambiguous identifiers, unsupported types such as enums, or an empty reader yield incomplete evidence. A confirmed mismatch takes priority when another event is unsupported.
 - **Deployment.** `mode: verify` skips the lease and upload. In deploy mode the check runs after build and tests, before binary upload. A lease can already be reserved. Only `idl-path` publishes an IDL.
+
+## Rehearse a Solana rule change
+
+[See the pinned Ubuntu job](.github/workflows/ci.yml) for a complete run with two builds of the bundled Hello program. The default preview workflow skips this check.
+
+Will your release command still install a larger build with `ExtendProgram` disabled? Draft runs the same upgrade with [SIMD-0685](https://solana.com/upgrades/simpler-program-deploys) off and on. Add a reference command to compare two deployment tools. Both use the same pair of program binaries. You supply the commands and their provenance. Draft does not check out another revision.
+
+Use Node 20+, Bash, `solana-keygen` and `solana-test-validator` from Agave 4.5.2 on an isolated runner. This example also uses the matching `solana` CLI. Run from a checkout containing this Action and your two builds.
+
+```bash
+upgrade='solana -u "$DRAFT_RPC_URL" -k "$ANCHOR_WALLET" program deploy "$DRAFT_SO_PATH" --program-id "$DRAFT_PROGRAM_ID" --use-rpc'
+node cli.mjs runtime old.so larger.so --test "$upgrade" --cluster devnet
+```
+
+Replace `--test "$upgrade"` with `--test 'bash ci/upgrade.sh'` to exercise your actual tooling. Optionally add `--base 'bash ci/previous-upgrade.sh'`. Rerun the command on a schedule to recheck a fixed release as activation changes. No schedule runs by default.
+
+### Check several upgrade paths
+
+A dashboard and a release script can upgrade the same program differently. Give each path a name and a command to see both in one PR review. The following example compares the dashboard against an earlier version and also checks the release script.
+
+```bash
+node cli.mjs runtime old.so larger.so \
+  --workflow "Release script" --test 'bash ci/release.sh' \
+  --workflow Dashboard --base 'bash ci/previous-dashboard.sh' --test 'bash ci/dashboard.sh' \
+  --balance-sol 3 --cluster devnet
+```
+
+- Begin each group with `--workflow`. Give it one `--test` and optionally one `--base`. Draft runs up to eight groups in order, using two fresh validators per command. Choose distinct, public names of up to 48 ASCII letters, digits, single spaces, underscores, hyphens or dots between digits. Start with a letter or digit. Names are case-insensitive for uniqueness. Draft runs only the paths you supply.
+- All paths share the builds and cluster observation. The most serious proposed result leads the review, in order of failed, incomplete, changed and passed. A passing path cannot hide a failure in another path. A reference is a comparison, so its own nonzero exit alone does not fail the proposed change.
+- Optional `--balance-sol` sets the temporary payer's balance on every local ledger. Draft checks it over RPC before running each command. Use a positive decimal SOL amount with at most nine decimal places, up to 9007199.254740991 SOL. Omit it for the validator's default mint. For a fixed balance, each available ending balance is a confirmed read. Rent, refunds and transfers can all affect it. A successful run shows that balance sufficed for this case. It does not establish the minimum balance or a fee saving.
+
+**Explain a refusal.** A failing command can write one JSON object to the per-run file at `DRAFT_DIAGNOSTIC_PATH` before returning its usual nonzero exit. For example, if your client rejects the upgrade for insufficient funds, write its actual upfront requirement in integer lamports.
+
+```js
+import { writeFileSync } from "node:fs";
+if (result.reason === "no_funds" && process.env.DRAFT_DIAGNOSTIC_PATH) {
+  writeFileSync(process.env.DRAFT_DIAGNOSTIC_PATH, JSON.stringify({
+    reason: "no_funds", requiredLamports: result.cost
+  }));
+}
+```
+
+Use `{"reason":"no_funds"}` if the amount is unknown. The other supported values are `{"reason":"extend_rejected"}` and `{"reason":"unsupported_sbpf"}`. Supply only the fields shown, up to 512 bytes. Draft ignores invalid or missing files, raw command output and explanations from successful or interrupted commands. It labels the reason as client-reported. Only the exit, installed bytes and configured rule checks decide the result.
+
+### Interpret the result
+
+- **Inputs.** Supply two workspace files within the Loader v3 size limit. The second must be larger. Set `DRAFT_PROGRAM_ID` for programs with a fixed address. Otherwise the pilot uses Draft's local test address.
+- **Each run.** A fresh local ledger starts with the old binary at that address and SIMD-0433 active. Draft checks the gates and starting bytes through RPC. The command has two minutes to upgrade and confirm. A pass requires exit zero and an exact match with the candidate bytes in ProgramData. Draft looks for a successful top-level `ExtendProgram` in the last four transactions for that address. Silence about that instruction proves nothing.
+- **Command environment.** Bash receives the local URL in `DRAFT_RPC_URL`, `SOLANA_RPC_URL` and `ANCHOR_PROVIDER_URL`, a temporary local authority file in `ANCHOR_WALLET`, the program address in `DRAFT_PROGRAM_ID` and a copy of the candidate in `DRAFT_SO_PATH`. Use these inputs explicitly. Only `PATH` is inherited. Each run has a temporary home and shares the project working directory. Draft suppresses command output because some tools print signer recovery material. Use trusted commands and disposable runners. This is not a sandbox.
+- **After a failure.** Each cell shows the command exit and the bytes observed on that ledger. `exit 1, original installed` means the original build was still present. `exit 1, candidate installed` means the new bytes landed and the command still failed. Check the remaining steps before retrying. `other bytes` matches neither build. `bytes unknown` means the read could not establish the contents. Interrupted commands stay incomplete.
+- **Before release.** Check SIMD-0433 on the target cluster with a read-only lookup. If active, rehearse direct `Upgrade` against the local validator at `DRAFT_RPC_URL` and run application tests on the upgraded build. Automatic resizing lets you drop the separate extension before SIMD-0685 removes `ExtendProgram`.
+- **Activation.** Omit `--cluster` for local evidence only. With `devnet` or `mainnet-beta`, Draft reads the public RPC genesis hash and two feature accounts at finalized commitment. The lookup sends no binaries, program addresses or transactions. Draft still supplies a local RPC URL to each upgrade command. Draft reports resizing and removal separately at the observed slot. It selects a matching local result only when resizing is active and the removal state is known. Approval and rollout dates never establish activation. Other local defaults may differ from the target cluster.
+
+| Candidate result | Draft report | CLI exit |
+| --- | --- | --- |
+| Exact install under both rules | Passed | 0 |
+| Command failed only under the other rule, or one rule failed and no cluster was requested | Changed · advisory | 0 |
+| Requested cluster has resizing inactive or either activation is unknown | Incomplete · no confirmed match | 0 |
+| Command failed under the observed rule or under both rules | Failed | 1 |
+| Missing command, exit zero without matching bytes or setup failure | Incomplete | 2 |
+
+If you require positive evidence in CI, check that the Action output `verify-status` is `passed`. An advisory or an unavailable cluster observation can return zero. A failure under both rules takes precedence over missing activation. A reference command failure alone never blocks the candidate. These observations cover the supplied upgrade commands. They do not verify app behavior, multisig execution or general cluster compatibility.
+
+**PR review.** Use a trusted same-repo job after checkout with Agave already on `PATH`. The existing [report contract](#structured-report-contract-0txdraftreportv1) puts the result in the Draft review. Use a fresh report filename inside the workspace. Use `comment: false` for a job summary only. The standalone CLI also writes a GitHub step summary when no report path is set.
+
+```yaml
+- uses: 0sumTX/draft-preview@v1.13.0
+  with:
+    mode: verify
+    so-path: larger.so
+    report-path: runtime-report.json
+    verify-cmd: >-
+      node "$GITHUB_ACTION_PATH/cli.mjs" runtime old.so "$DRAFT_SO_PATH"
+      --workflow "Release script" --test 'bash ci/release.sh'
+      --workflow Dashboard --test 'bash ci/dashboard.sh' --cluster devnet
+```
 
 ## When a test disappears
 
@@ -362,8 +502,8 @@ By default, Draft updates one comment on each push. Separate Surfpool jobs keep 
 | --- | --- |
 | **Top actions** | Prefilled simulation examples appear first when available. Other controls, including **Try preview**, **Verify result** and **Replay**, move into **Build & lease details** in that case. |
 | **Findings** | Prioritized numbered list (`P0 · Blocking`, `P1 · Review`, `P2 · Note`) shown only when real issues, behavioral diffs, compute breaches, or warnings occur |
-| **Evidence** | Explicit **Ran**, **Changed**, **Verified** (on-chain ProgramData vs. upload-only vs. report binary hash match), and **Unchecked** scope on every run |
-| **Copy this prompt into your coding agent** | A single visible block contains the task and PR link when available. A failed check asks for diagnosis and a proposed fix. A passing check asks for independent review. The prompt requests no edits. |
+| **Evidence** | Runtime comparisons lead with the installation result under each rule. Expand the command details for exit codes and hashes. Preview-only and matched event reviews also fold their evidence. Other checks show explicit **Ran**, **Changed**, **Verified** (on-chain ProgramData vs. upload-only vs. report binary hash match), and **Unchecked** scope on every run |
+| **Copy this prompt into your coding agent** | Expand **Review with a coding agent** for the task and PR link when available. A failed check asks for diagnosis and a proposed fix. A passing check asks for independent review. The prompt requests no edits. |
 | **Build & lease details** | Inspect the project replay command, workflow commit, PR head when different, and lease terms. Copy the program ID and full binary SHA-256 separately when available. |
 
 ## How long previews last

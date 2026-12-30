@@ -1,8 +1,9 @@
 name: ci
+run-name: Draft · Did the CLI change break the upgrade?
 
 on:
   push:
-    branches: [main]
+    branches: [main, "test/runtime-*"]
   pull_request:
 
 permissions:
@@ -13,10 +14,82 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 24
       - run: node --check lib.mjs && node --check index.mjs && node --check litesvm.mjs && node --check cli.mjs && node --check report.mjs && node --test *.test.mjs
+      - name: Review local hints and the recorded demo before installing Agave
+        run: |
+          node cli.mjs compat
+          node cli.mjs compat --demo
+      - name: Install Agave for two local upgrade rules
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/anza-xyz/agave/releases/download/v4.5.2/solana-release-x86_64-unknown-linux-gnu.tar.bz2 -o runtime.tar.bz2
+          echo '57705a1dc97306cdf5c43026c0b4baaa99c3b4601fc07c40dd42abc0f38a3933  runtime.tar.bz2' | sha256sum -c -
+          tar -xjf runtime.tar.bz2 solana-release/bin/{solana,solana-keygen,solana-test-validator}
+          curl -fsSL --retry 3 https://github.com/anza-xyz/agave/releases/download/v4.4.2/solana-release-x86_64-unknown-linux-gnu.tar.bz2 -o older.tar.bz2
+          echo '165d29fa81f8a0bce57c647124e38b3e0f1a03fedbb29c2d197df1a780467b1b  older.tar.bz2' | sha256sum -c -
+          tar -xjOf older.tar.bz2 solana-release/bin/solana > solana-release/bin/solana-4.4.2
+          curl -fsSL --retry 3 https://github.com/anza-xyz/agave/releases/download/v4.3.2/solana-release-x86_64-unknown-linux-gnu.tar.bz2 -o previous.tar.bz2
+          echo '5c9599d7fa397375df69d58e8d4f550ee45463dd6d1ecad9e5a1f053ce8e0933  previous.tar.bz2' | sha256sum -c -
+          tar -xjOf previous.tar.bz2 solana-release/bin/solana > solana-release/bin/solana-4.3.2
+          chmod +x solana-release/bin/solana-{4.3.2,4.4.2}
+          echo "$PWD/solana-release/bin" >> "$GITHUB_PATH"
+      - name: Compare two CLI releases and a one-flag change
+        id: runtime
+        uses: ./
+        with:
+          mode: verify
+          comment: "false"
+          install-sbf: "true"
+          working-directory: examples/hello
+          build-cmd: |
+            cargo build-sbf --arch v3 --tools-version v1.56 --sbf-out-dir target/small
+            cargo build-sbf --arch v3 --tools-version v1.56 --features big --sbf-out-dir target/big
+          so-path: target/big/draft_hello.so
+          report-path: runtime.json
+          verify-cmd: bash compare-cli.sh
+      - name: Verify each install, the control and the unchanged single-comparison interface
+        working-directory: examples/hello
+        env:
+          RESULT: ${{ steps.runtime.outputs.verify-status }}
+        run: |
+          test "$RESULT" = changed
+          jq -e '.status == "changed" and .runtime.balanceLamports == 5000000000 and
+            (.runtime.workflows | map(.name) == ["Solana CLI 4.4.2","4.4.2 --no-auto-extend","Solana CLI 4.5.2"]) and
+            all(.runtime.workflows[].pair[]; (.endLamports | type) == "number") and
+            .runtime.workflows[0].extensions == ["Candidate"] and
+            .runtime.workflows[0].pair[0].code == 0 and .runtime.workflows[0].pair[0].bytes == "candidate installed" and
+            .runtime.workflows[0].pair[1].code == 1 and .runtime.workflows[0].pair[1].bytes == "original installed" and
+            all(.runtime.workflows[1:][].pair[]; .code == 0 and .bytes == "candidate installed")' runtime.json
+          DRAFT_REPORT_PATH=reference.json node ../../cli.mjs runtime target/small/draft_hello.so target/big/draft_hello.so \
+            --base 'bash upgrade.sh extend' --test 'bash upgrade.sh'
+          jq -e '.status == "passed" and .runtime.comparisons[0].disabled == "fixed" and .runtime.extensions == ["Reference"] and
+            .runtime.base[0].code == 0 and .runtime.base[0].bytes == "candidate installed" and
+            .runtime.base[1].code != 0 and .runtime.base[1].bytes == "original installed" and
+            all(.runtime.pair[]; .code == 0 and .bytes == "candidate installed")' reference.json
+          code=0
+          DRAFT_REPORT_PATH=regression.json node ../../cli.mjs runtime target/small/draft_hello.so target/big/draft_hello.so \
+            --base 'bash upgrade.sh' --test 'bash upgrade.sh previous' --fail-on-regression || code=$?
+          test "$code" = 1
+          jq -e '.status == "failed" and .runtime.failOnRegression and
+            .runtime.comparisons == [{"workflow":null,"allowed":"unchanged","disabled":"regression"}] and
+            .runtime.pair[1].bytes == "original installed"' regression.json
+          solana-4.3.2 --version | grep -E ' 4\.3\.2( |$)'
+          DRAFT_REPORT_PATH=existing.json node ../../cli.mjs runtime target/small/draft_hello.so target/big/draft_hello.so \
+            --base 'bash upgrade.sh 4.3.2' --test 'bash upgrade.sh previous' --fail-on-regression
+          jq -e '.status == "changed" and .runtime.comparisons[0].disabled == "existing" and
+            all(.runtime.base, .runtime.pair; .[0].code == 0 and .[0].bytes == "candidate installed" and
+              .[1].code == 1 and .[1].bytes == "original installed")' existing.json
+          upgrade='bash upgrade.sh'
+          code=0
+          DRAFT_REPORT_PATH=failure.json node ../../cli.mjs runtime target/small/draft_hello.so target/big/draft_hello.so \
+            --base 'exit 1' --test "$upgrade && exit 1" || code=$?
+          test "$code" = 1
+          jq -e '.status == "failed" and (.summary | contains("off exit 1, original installed, on exit 1, original installed") and contains("off exit 1, candidate installed, on exit 1, candidate installed"))' failure.json
       - name: Check event layouts through the composite Action
         id: events
         uses: ./
@@ -35,3 +108,5 @@ jobs:
         run: |
           test "$STATUS" = verified
           jq -e '.status == "matched" and .compared == 1 and .total == 1' <<< "$LAYOUT"
+          result=$(node cli.mjs events events.rs reader.json)
+          [[ "$result" == *"1 of 1"* && "$result" != *undefined* ]]
